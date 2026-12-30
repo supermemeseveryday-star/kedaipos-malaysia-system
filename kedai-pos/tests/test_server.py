@@ -63,6 +63,82 @@ class ApiTest(unittest.TestCase):
         _, products = self.owner.call("GET", "/api/products")
         return next(p["stock"] for p in products if p["id"] == pid)
 
+    def sell(self, pid, qty, method="cash", **extra):
+        body = {"items": [{"product_id": pid, "quantity": qty}], "payment": {"method": method}, **extra}
+        return self.staff.call("POST", "/api/orders", body)
+
+    def order_count(self):
+        return len(self.owner.call("GET", "/api/orders")[1])
+
+    def test_cash_is_rounded_to_five_sen_but_qr_is_exact(self):
+        pid = self.add_product(stock=20, price=2.37)
+        for qty, method, expected in ((1, "cash", 235), (1, "qr", 237), (4, "cash", 950)):
+            status, body = self.sell(pid, qty, method)
+            self.assertEqual((status, body["total_cents"]), (201, expected))
+        self.assertEqual([server.round_cash(c) for c in range(100, 110)],
+                         [100, 100, 100, 105, 105, 105, 105, 105, 110, 110])
+
+    def test_refused_sale_leaves_no_open_order(self):
+        pid = self.add_product(stock=1)
+        before = self.order_count()
+        self.assertEqual(self.sell(pid, 2)[0], 409)
+        self.assertEqual(self.sell(pid, 1, expected_total_cents=1)[0], 409)
+        self.assertEqual(self.sell(pid, 1, "card")[0], 400)
+        self.assertEqual(self.order_count(), before)
+        self.assertEqual(self.stock_of(pid), 1)
+
+    def test_retried_sale_is_recorded_once(self):
+        pid = self.add_product(stock=5)
+        first = self.sell(pid, 1, client_ref="retry-1")[1]
+        second = self.sell(pid, 1, client_ref="retry-1")[1]
+        self.assertEqual(first["receipt_no"], second["receipt_no"])
+        self.assertEqual(self.stock_of(pid), 4)
+
+    def test_open_edit_form_does_not_undo_sales(self):
+        pid = self.add_product(stock=50)
+        self.sell(pid, 5)
+        url = f"/api/products/{pid}"
+        self.assertEqual(self.owner.call("PUT", url, {"price": 3, "stock": 50, "stock_base": 50})[0], 200)
+        self.assertEqual(self.stock_of(pid), 45)
+        self.assertEqual(self.owner.call("PUT", url, {"stock": 60, "stock_base": 50})[0], 409)
+        self.assertEqual(self.owner.call("PUT", url, {"stock": 60, "stock_base": 45})[0], 200)
+        self.assertEqual(self.stock_of(pid), 60)
+
+    def test_slow_sheet_sync_does_not_block_checkout(self):
+        pid = self.add_product(stock=5)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_google(*args, **kwargs):
+            entered.set()
+            release.wait(15)
+            raise RuntimeError("offline")
+
+        self.owner.call("POST", "/api/settings", {"sheet_sync_enabled": True, "google_sheet_id": "x"})
+        real = server.sheets_call
+        server.sheets_call = slow_google
+        worker = threading.Thread(target=lambda: self.owner.call("POST", "/api/google/sync", {}))
+        try:
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.sell(pid, 1)[0], 201)
+            self.assertTrue(worker.is_alive())
+        finally:
+            release.set()
+            worker.join(10)
+            server.sheets_call = real
+            self.owner.call("POST", "/api/settings", {"sheet_sync_enabled": False, "google_sheet_id": ""})
+
+    def test_old_database_is_upgraded(self):
+        server.init_db()
+        with server.connect() as db:
+            db.execute("DROP INDEX idx_orders_client_ref")
+            db.execute("ALTER TABLE orders DROP COLUMN client_ref")
+            db.execute("ALTER TABLE orders DROP COLUMN rounding_cents")
+        server.init_db()
+        with server.connect() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(orders)")}
+        self.assertLessEqual({"client_ref", "rounding_cents"}, columns)
+
     def test_setup_only_once(self):
         status, _ = self.anon.call("POST", "/api/setup", {"username": "other", "password": "password123"})
         self.assertEqual(status, 409)

@@ -34,6 +34,8 @@ HOST = os.environ.get("KEDAI_HOST", "0.0.0.0")
 PORT = int(os.environ.get("KEDAI_PORT", "8765"))
 MAX_BODY = 10 * 1024 * 1024
 DB_LOCK = threading.RLock()
+# Serializes Sheets syncs. Kept apart from DB_LOCK so slow Google calls never stall the till.
+SYNC_LOCK = threading.Lock()
 SESSIONS: dict[str, tuple[int, float]] = {}
 LOGIN_FAILURES: dict[str, list[float]] = {}
 LOGIN_WINDOW = 15 * 60
@@ -152,6 +154,13 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
         CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
         """)
+        # Columns added after the first release; upgrade existing shop databases in place.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(orders)")}
+        if "rounding_cents" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN rounding_cents INTEGER NOT NULL DEFAULT 0")
+        if "client_ref" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN client_ref TEXT")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_client_ref ON orders(client_ref)")
 
 
 def as_dict(row):
@@ -181,6 +190,11 @@ def money(cents: int) -> str:
     return f"{cents / 100:.2f}"
 
 
+def round_cash(cents: int) -> int:
+    """Malaysian rounding mechanism: cash bill totals go to the nearest 5 sen."""
+    return (cents + 2) // 5 * 5
+
+
 def finite_number(value, label: str, minimum: float = 0, maximum: float = 1_000_000_000) -> float:
     try:
         number = float(value)
@@ -193,6 +207,55 @@ def finite_number(value, label: str, minimum: float = 0, maximum: float = 1_000_
 
 class NotFound(Exception):
     """Raised for API paths that do not name a valid record; answered with 404."""
+
+
+class ApiError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def settle_order(db, user_id, oid, method, cash_received, reference) -> dict:
+    """Take payment for an open order. The caller owns the transaction."""
+    if method not in ("cash", "qr"):
+        raise ApiError("Choose cash or DuitNow QR")
+    order = db.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    if not order:
+        raise ApiError("Order not found", 404)
+    if order["status"] != "open":
+        raise ApiError("This order is already settled or closed", 409)
+    lines = db.execute("SELECT * FROM order_items WHERE order_id=?", (oid,)).fetchall()
+    # Sum per product so an item split across several lines cannot oversell.
+    needed = {}
+    for line in lines:
+        if line["product_id"] is not None:
+            qty, name = needed.get(line["product_id"], (0, line["product_name"]))
+            needed[line["product_id"]] = (qty + line["quantity"], name)
+    for pid, (qty, name) in needed.items():
+        product = db.execute("SELECT stock FROM products WHERE id=?", (pid,)).fetchone()
+        if product and product["stock"] < qty:
+            raise ApiError(f"Not enough stock for {name}", 409)
+    total, received, change = order["total_cents"], 0, 0
+    if method == "cash":
+        total = round_cash(total)
+        if cash_received is None:
+            cash_received = total / 100
+        received = round(finite_number(cash_received, "Cash received") * 100)
+        if received < total:
+            raise ApiError("Cash received must cover the total")
+        change = received - total
+    rounding = total - order["total_cents"]
+    receipt = f"KED-{datetime.now(business_zone()).strftime('%y%m%d')}-{oid:05d}"
+    paid = now_iso()
+    db.execute("UPDATE orders SET status='paid',receipt_no=?,cashier_id=?,payment_method=?,payment_reference=?,"
+               "cash_received_cents=?,change_cents=?,total_cents=?,rounding_cents=?,paid_at=? WHERE id=?",
+               (receipt, user_id, method, str(reference)[:100], received, change, total, rounding, paid, oid))
+    for line in lines:
+        if line["product_id"] is not None:
+            db.execute("UPDATE products SET stock=stock-?,updated_at=? WHERE id=?",
+                       (line["quantity"], paid, line["product_id"]))
+    audit(db, user_id, "settle", "order", oid, {"receipt": receipt, "method": method})
+    return {"ok": True, "receipt_no": receipt, "paid_at": paid, "change_cents": change, "total_cents": total}
 
 
 def path_id(path: str, index: int) -> int:
@@ -284,7 +347,7 @@ def sheets_call(db, method, path, payload=None, query=None):
 
 def sync_google_sheet():
     """POS-first sheet sync. Sales are exports; owner-enabled product/expense edits import."""
-    with DB_LOCK, connect() as db:
+    with SYNC_LOCK, connect() as db:
         sheet_id=setting(db,"google_sheet_id","")
         enabled=setting(db,"sheet_sync_enabled",False)
         if not enabled:
@@ -319,75 +382,77 @@ def sync_google_sheet():
                 rng=urllib.parse.quote(f"{tab}!A1:{chr(64+len(head))}1",safe="")
                 sheets_call(db,"PUT",f"spreadsheets/{urllib.parse.quote(sheet_id,safe='')}/values/{rng}",{"values":[head]},query={"valueInputOption":"RAW"})
         product_rows=values("Products","A1:H2000")
-        prod_base=setting(db,"sheet_products_baseline",{})
-        if setting(db,"sheets_import_products",False) and len(product_rows)>1:
-            for row in product_rows[1:]:
-                if len(row)<6:
-                    continue
-                try:
-                    pid=int(row[0]) if row[0] else 0
-                    name=str(row[1]).strip(); category=str(row[2] or "General"); sku=str(row[3] or "")
-                    price=round(finite_number(row[4], "Price")*100); stock=finite_number(row[5], "Stock")
-                    if not name or price<0 or stock<0:
+        expense_rows=values("Expenses","A1:E2000")
+        with DB_LOCK:
+            prod_base=setting(db,"sheet_products_baseline",{})
+            if setting(db,"sheets_import_products",False) and len(product_rows)>1:
+                for row in product_rows[1:]:
+                    if len(row)<6:
                         continue
-                except (ValueError,TypeError):
-                    continue
-                if not pid:
-                    cur=db.execute("INSERT INTO products(name,category,sku,price_cents,stock,updated_at) VALUES(?,?,?,?,?,?)",(name,category,sku,price,stock,now_iso()))
-                    audit(db,None,"import_sheet","product",cur.lastrowid,{"source":"Google Sheets"})
-                    continue
-                local=db.execute("SELECT * FROM products WHERE id=?",(pid,)).fetchone()
-                if not local:
-                    continue
-                fields={"name":name,"category":category,"sku":sku,"price_cents":price,"stock":stock}
-                base=prod_base.get(str(pid))
-                if base and fields!={k:base.get(k) for k in fields}:
-                    current={"name":local["name"],"category":local["category"],"sku":local["sku"],"price_cents":local["price_cents"],"stock":local["stock"]}
-                    if current=={k:base.get(k) for k in fields}:
-                        db.execute("UPDATE products SET name=?,category=?,sku=?,price_cents=?,stock=?,updated_at=? WHERE id=?",(name,category,sku,price,stock,now_iso(),pid))
-                        audit(db,None,"import_sheet","product",pid,{"source":"Google Sheets"})
-                    elif current!=fields:
-                        audit(db,None,"sync_conflict","product",pid,{"winner":"POS"})
-        products=db.execute("SELECT * FROM products ORDER BY id").fetchall()
-        product_table=[headers["Products"]]
-        baseline={}
-        for p in products:
-            product_table.append([p["id"],p["name"],p["category"],p["sku"],money(p["price_cents"]),p["stock"],p["active"],p["updated_at"]])
-            baseline[str(p["id"]) ]={"name":p["name"],"category":p["category"],"sku":p["sku"],"price_cents":p["price_cents"],"stock":p["stock"]}
+                    try:
+                        pid=int(row[0]) if row[0] else 0
+                        name=str(row[1]).strip(); category=str(row[2] or "General"); sku=str(row[3] or "")
+                        price=round(finite_number(row[4], "Price")*100); stock=finite_number(row[5], "Stock")
+                        if not name or price<0 or stock<0:
+                            continue
+                    except (ValueError,TypeError):
+                        continue
+                    if not pid:
+                        cur=db.execute("INSERT INTO products(name,category,sku,price_cents,stock,updated_at) VALUES(?,?,?,?,?,?)",(name,category,sku,price,stock,now_iso()))
+                        audit(db,None,"import_sheet","product",cur.lastrowid,{"source":"Google Sheets"})
+                        continue
+                    local=db.execute("SELECT * FROM products WHERE id=?",(pid,)).fetchone()
+                    if not local:
+                        continue
+                    fields={"name":name,"category":category,"sku":sku,"price_cents":price,"stock":stock}
+                    base=prod_base.get(str(pid))
+                    if base and fields!={k:base.get(k) for k in fields}:
+                        current={"name":local["name"],"category":local["category"],"sku":local["sku"],"price_cents":local["price_cents"],"stock":local["stock"]}
+                        if current=={k:base.get(k) for k in fields}:
+                            db.execute("UPDATE products SET name=?,category=?,sku=?,price_cents=?,stock=?,updated_at=? WHERE id=?",(name,category,sku,price,stock,now_iso(),pid))
+                            audit(db,None,"import_sheet","product",pid,{"source":"Google Sheets"})
+                        elif current!=fields:
+                            audit(db,None,"sync_conflict","product",pid,{"winner":"POS"})
+            products=db.execute("SELECT * FROM products ORDER BY id").fetchall()
+            product_table=[headers["Products"]]
+            baseline={}
+            for p in products:
+                product_table.append([p["id"],p["name"],p["category"],p["sku"],money(p["price_cents"]),p["stock"],p["active"],p["updated_at"]])
+                baseline[str(p["id"]) ]={"name":p["name"],"category":p["category"],"sku":p["sku"],"price_cents":p["price_cents"],"stock":p["stock"]}
+            exp_base=setting(db,"sheet_expenses_baseline",{})
+            if setting(db,"sheets_import_expenses",False) and len(expense_rows)>1:
+                for row in expense_rows[1:]:
+                    if len(row)<4:continue
+                    try:
+                        eid=int(row[0]) if row[0] else 0; desc=str(row[1]).strip(); category=str(row[2] or "General"); amount=round(finite_number(row[3], "Amount", 0.01)*100)
+                        if not desc or amount<=0:continue
+                    except (ValueError,TypeError):continue
+                    if not eid:
+                        cur=db.execute("INSERT INTO expenses(description,category,amount_cents,created_at) VALUES(?,?,?,?)",(desc,category,amount,now_iso()))
+                        audit(db,None,"import_sheet","expense",cur.lastrowid,{"source":"Google Sheets"})
+                        continue
+                    local=db.execute("SELECT * FROM expenses WHERE id=?",(eid,)).fetchone(); base=exp_base.get(str(eid))
+                    fields={"description":desc,"category":category,"amount_cents":amount}
+                    if local and base and fields!={k:base.get(k) for k in fields}:
+                        current={"description":local["description"],"category":local["category"],"amount_cents":local["amount_cents"]}
+                        if current=={k:base.get(k) for k in fields}:
+                            db.execute("UPDATE expenses SET description=?,category=?,amount_cents=? WHERE id=?",(desc,category,amount,eid))
+                            audit(db,None,"import_sheet","expense",eid,{"source":"Google Sheets"})
+                        elif current!=fields:
+                            audit(db,None,"sync_conflict","expense",eid,{"winner":"POS"})
+            expenses=db.execute("SELECT * FROM expenses ORDER BY id").fetchall()
+            expense_table=[headers["Expenses"]]; exp_snapshot={}
+            for x in expenses:
+                expense_table.append([x["id"],x["description"],x["category"],money(x["amount_cents"]),x["created_at"]])
+                exp_snapshot[str(x["id"]) ]={"description":x["description"],"category":x["category"],"amount_cents":x["amount_cents"]}
+            orders=db.execute("SELECT o.*,u.display_name cashier FROM orders o LEFT JOIN users u ON u.id=o.cashier_id ORDER BY o.id").fetchall()
+            sales=[headers["Sales"]]
+            for o in orders:
+                sales.append([o["id"],o["receipt_no"] or "",o["status"],money(o["subtotal_cents"]),money(o["tax_cents"]),money(o["total_cents"]),o["payment_method"] or "",o["created_at"],o["paid_at"] or "",o["cashier"] or "",money(o["cash_received_cents"]),money(o["change_cents"]),o["refunded_at"] or "",o["refund_note"]])
         write_table("Products",product_table)
         set_setting(db,"sheet_products_baseline",baseline)
-        expense_rows=values("Expenses","A1:E2000")
-        exp_base=setting(db,"sheet_expenses_baseline",{})
-        if setting(db,"sheets_import_expenses",False) and len(expense_rows)>1:
-            for row in expense_rows[1:]:
-                if len(row)<4:continue
-                try:
-                    eid=int(row[0]) if row[0] else 0; desc=str(row[1]).strip(); category=str(row[2] or "General"); amount=round(finite_number(row[3], "Amount", 0.01)*100)
-                    if not desc or amount<=0:continue
-                except (ValueError,TypeError):continue
-                if not eid:
-                    cur=db.execute("INSERT INTO expenses(description,category,amount_cents,created_at) VALUES(?,?,?,?)",(desc,category,amount,now_iso()))
-                    audit(db,None,"import_sheet","expense",cur.lastrowid,{"source":"Google Sheets"})
-                    continue
-                local=db.execute("SELECT * FROM expenses WHERE id=?",(eid,)).fetchone(); base=exp_base.get(str(eid))
-                fields={"description":desc,"category":category,"amount_cents":amount}
-                if local and base and fields!={k:base.get(k) for k in fields}:
-                    current={"description":local["description"],"category":local["category"],"amount_cents":local["amount_cents"]}
-                    if current=={k:base.get(k) for k in fields}:
-                        db.execute("UPDATE expenses SET description=?,category=?,amount_cents=? WHERE id=?",(desc,category,amount,eid))
-                        audit(db,None,"import_sheet","expense",eid,{"source":"Google Sheets"})
-                    elif current!=fields:
-                        audit(db,None,"sync_conflict","expense",eid,{"winner":"POS"})
-        expenses=db.execute("SELECT * FROM expenses ORDER BY id").fetchall()
-        expense_table=[headers["Expenses"]]; exp_snapshot={}
-        for x in expenses:
-            expense_table.append([x["id"],x["description"],x["category"],money(x["amount_cents"]),x["created_at"]])
-            exp_snapshot[str(x["id"]) ]={"description":x["description"],"category":x["category"],"amount_cents":x["amount_cents"]}
-        write_table("Expenses",expense_table);set_setting(db,"sheet_expenses_baseline",exp_snapshot)
-        orders=db.execute("SELECT o.*,u.display_name cashier FROM orders o LEFT JOIN users u ON u.id=o.cashier_id ORDER BY o.id").fetchall()
-        sales=[headers["Sales"]]
-        for o in orders:
-            sales.append([o["id"],o["receipt_no"] or "",o["status"],money(o["subtotal_cents"]),money(o["tax_cents"]),money(o["total_cents"]),o["payment_method"] or "",o["created_at"],o["paid_at"] or "",o["cashier"] or "",money(o["cash_received_cents"]),money(o["change_cents"]),o["refunded_at"] or "",o["refund_note"]])
+        write_table("Expenses",expense_table)
+        set_setting(db,"sheet_expenses_baseline",exp_snapshot)
         write_table("Sales",sales)
         set_setting(db,"google_sync_at",now_iso());set_setting(db,"google_sync_error","")
         return {"ok":True,"products":len(products),"expenses":len(expenses),"orders":len(orders),"url":setting(db,"google_sheet_url","")}
@@ -472,6 +537,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.api_post(path, body)
             except NotFound:
                 return self.send_json({"error": "Not found"}, 404)
+            except ApiError as exc:
+                return self.send_json({"error": str(exc)}, exc.status)
             except sqlite3.IntegrityError as exc:
                 if "users.username" in str(exc):
                     return self.send_json({"error": "That username is already taken"}, 409)
@@ -652,6 +719,16 @@ class Handler(BaseHTTPRequestHandler):
         user = self.require_user()
         if not user:
             return
+        if path == "/api/google/sync":
+            # Handled outside DB_LOCK: it waits on Google, and checkout must keep working meanwhile.
+            if user["role"] != "owner":
+                return self.send_json({"error":"Owner access required"},403)
+            try:
+                return self.send_json(sync_google_sheet())
+            except Exception as exc:
+                with connect() as db:
+                    set_setting(db,"google_sync_error",str(exc)[:1000])
+                return self.send_json({"error":str(exc)},502)
         with DB_LOCK, connect() as db:
             if path == "/api/logout":
                 cookie = self.headers.get("Cookie", "")
@@ -675,7 +752,16 @@ class Handler(BaseHTTPRequestHandler):
                 items = body.get("items") or []
                 if not items:
                     return self.send_json({"error": "Order has no items"}, 400)
+                payment = body.get("payment")
+                client_ref = (str(body.get("client_ref", ""))[:64] or None) if payment else None
                 db.execute("BEGIN IMMEDIATE")
+                if client_ref:
+                    # A retry after a dropped Wi-Fi reply must not sell the same cart twice.
+                    done = db.execute("SELECT id,status,receipt_no,total_cents,change_cents FROM orders WHERE client_ref=?",
+                                      (client_ref,)).fetchone()
+                    if done:
+                        db.rollback()
+                        return self.send_json(as_dict(done))
                 normalized=[]; subtotal=0
                 for item in items:
                     try:
@@ -698,7 +784,7 @@ class Handler(BaseHTTPRequestHandler):
                     rate = float(json.loads(db.execute("SELECT value FROM settings WHERE key='tax_rate'").fetchone()[0])) if enabled else 0
                 except (TypeError, ValueError, json.JSONDecodeError):
                     rate = 0
-                tax=round(subtotal*rate/100)
+                tax=math.floor(subtotal*rate/100+0.5)  # half-up, same as the till screen
                 total=subtotal+tax
                 cur=db.execute("INSERT INTO orders(created_by,subtotal_cents,tax_cents,total_cents,created_at,note) VALUES(?,?,?,?,?,?)",
                                (user["id"],subtotal,tax,total,now_iso(),str(body.get("note",""))[:500]))
@@ -707,8 +793,20 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("INSERT INTO order_items(order_id,product_id,product_name,sku,quantity,unit_price_cents,line_total_cents) VALUES(?,?,?,?,?,?,?)",
                                (oid,product["id"],product["name"],product["sku"],qty,product["price_cents"],line))
                 audit(db,user["id"],"create","order",oid,{"total_cents":subtotal})
+                result={"id":oid,"status":"open"}
+                if payment:
+                    # Sale and payment succeed or fail together, so a refused payment leaves no open order.
+                    try:
+                        if body.get("expected_total_cents", total) != total:
+                            raise ApiError("Prices have changed. Please check the new total.", 409)
+                        result.update(settle_order(db,user["id"],oid,str(payment.get("method","")),
+                                                   payment.get("cash_received"),payment.get("reference","")),status="paid")
+                        db.execute("UPDATE orders SET client_ref=? WHERE id=?",(client_ref,oid))
+                    except Exception:
+                        db.rollback()
+                        raise
                 db.commit()
-                return self.send_json({"id":oid,"status":"open"},201)
+                return self.send_json(result,201)
             if path == "/api/expenses":
                 if user["role"] != "owner":
                     return self.send_json({"error":"Owner access required"},403)
@@ -749,55 +847,17 @@ class Handler(BaseHTTPRequestHandler):
                     GOOGLE_TOKEN_CACHE=None
                 audit(db,user["id"],"update","settings","shop",{k:v for k,v in body.items() if k not in ("google_client_secret","merchant_qr")})
                 return self.send_json({"ok":True})
-            if path == "/api/google/sync":
-                if user["role"]!="owner":
-                    return self.send_json({"error":"Owner access required"},403)
-                try:
-                    result=sync_google_sheet()
-                    return self.send_json(result)
-                except Exception as exc:
-                    set_setting(db,"google_sync_error",str(exc)[:1000])
-                    return self.send_json({"error":str(exc)},502)
             if path.startswith("/api/orders/") and path.endswith("/pay"):
-                if user["role"] not in ("owner","staff"):
-                    return self.send_json({"error":"Access denied"},403)
-                oid=path_id(path,3); method=str(body.get("method",""))
-                if method not in ("cash","qr"):
-                    return self.send_json({"error":"Choose cash or DuitNow QR"},400)
+                oid=path_id(path,3)
                 db.execute("BEGIN IMMEDIATE")
-                order=db.execute("SELECT * FROM orders WHERE id=?",(oid,)).fetchone()
-                if not order:
-                    db.rollback(); return self.send_json({"error":"Order not found"},404)
-                if order["status"]!="open":
-                    db.rollback(); return self.send_json({"error":"This order is already settled or closed"},409)
-                lines=db.execute("SELECT * FROM order_items WHERE order_id=?",(oid,)).fetchall()
-                # Sum per product so an item split across several lines cannot oversell.
-                needed={}
-                for line in lines:
-                    if line["product_id"] is not None:
-                        qty,name=needed.get(line["product_id"],(0,line["product_name"]))
-                        needed[line["product_id"]]=(qty+line["quantity"],name)
-                for pid,(qty,name) in needed.items():
-                    product=db.execute("SELECT stock FROM products WHERE id=?",(pid,)).fetchone()
-                    if product and product["stock"] < qty:
-                        db.rollback(); return self.send_json({"error":f"Not enough stock for {name}"},409)
-                receipt=f"KED-{datetime.now(business_zone()).strftime('%y%m%d')}-{oid:05d}"
-                paid=now_iso()
                 try:
-                    received = round(finite_number(body.get("cash_received", order["total_cents"]/100), "Cash received")*100) if method == "cash" else 0
-                except ValueError as exc:
-                    db.rollback();return self.send_json({"error":str(exc)},400)
-                if method == "cash" and received < order["total_cents"]:
-                    db.rollback(); return self.send_json({"error":"Cash received must cover the total"},400)
-                change = received-order["total_cents"] if method == "cash" else 0
-                db.execute("UPDATE orders SET status='paid',receipt_no=?,cashier_id=?,payment_method=?,payment_reference=?,cash_received_cents=?,change_cents=?,paid_at=? WHERE id=? AND status='open'",
-                           (receipt,user["id"],method,str(body.get("reference",""))[:100],received,change,paid,oid))
-                for line in lines:
-                    if line["product_id"] is not None:
-                        db.execute("UPDATE products SET stock=stock-?,updated_at=? WHERE id=?",(line["quantity"],paid,line["product_id"]))
-                audit(db,user["id"],"settle","order",oid,{"receipt":receipt,"method":method})
+                    result=settle_order(db,user["id"],oid,str(body.get("method","")),
+                                        body.get("cash_received"),body.get("reference",""))
+                except Exception:
+                    db.rollback()
+                    raise
                 db.commit()
-                return self.send_json({"ok":True,"receipt_no":receipt,"paid_at":paid,"change_cents":change})
+                return self.send_json(result)
             if path.startswith("/api/orders/") and path.endswith("/refund"):
                 if user["role"] != "owner":
                     return self.send_json({"error":"Owner access required"},403)
@@ -900,6 +960,13 @@ class Handler(BaseHTTPRequestHandler):
                 name=str(body.get("name",row["name"])).strip()
                 price=round(finite_number(body.get("price",row["price_cents"]/100), "Price")*100)
                 stock=finite_number(body.get("stock",row["stock"]), "Stock")
+                if body.get("stock_base") not in (None, ""):
+                    # The edit form sends the stock it opened with, so sales made meanwhile are not undone.
+                    base=finite_number(body["stock_base"], "Stock")
+                    if stock == base:
+                        stock=row["stock"]
+                    elif row["stock"] != base:
+                        return self.send_json({"error":"Stock changed while you were editing. Close and open the product again."},409)
                 image=self.save_image(body["image"]) if body.get("image","").startswith("data:image/") else body.get("image",row["image"])
                 db.execute("UPDATE products SET name=?,category=?,sku=?,price_cents=?,stock=?,image=?,updated_at=? WHERE id=?",
                            (name,str(body.get("category",row["category"])),str(body.get("sku",row["sku"])),price,stock,image,now_iso(),pid))
